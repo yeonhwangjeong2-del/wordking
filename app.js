@@ -194,9 +194,12 @@ $('#photo').addEventListener('change', async e => {
 // ---------- test grading ----------
 const GRADE_SYSTEM = `You grade a Korean student's English vocabulary test.
 For each item you get the English word, the reference Korean meaning, and the student's Korean answer.
-Be lenient. Grade "o" if the answer is roughly the same or a similar meaning: a synonym, a looser or broader paraphrase,
-a different part of speech (e.g. 행복 for 행복한), another correct meaning of the word, or a small typo.
-Grade "tri" only if it is related but clearly misses the main sense. Grade "x" if it is wrong or unrelated.`;
+The standard: if the student knows the word the way they wrote it, could they read and freely translate an English sentence
+with this word without misunderstanding it? Judge the meaning, not the exact wording.
+Grade "o" if yes: the same meaning in other words, a close synonym, a different word form (행복 for 행복한), another real meaning of the word, or a small typo.
+Grade "tri" if it points in the right direction but would cause mistakes in some sentences: too vague, too narrow, or the wrong nuance.
+Grade "x" if it would lead to a wrong reading of the sentence, or it is unrelated.
+Do not stretch to accept an answer just because it is loosely associated with the word.`;
 const GRADE_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['grades'],
   properties: { grades: { type: 'array', items: {
@@ -219,6 +222,8 @@ async function grade(items) {
 
 // ctx: { fid, n, kind, ids } — kind is test | r1 | r2 | big | practice; ids are Day n's words for a 1차 시험.
 function startTest(items, ctx, title) {
+  items = [...items];
+  for (let i = items.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [items[i], items[j]] = [items[j], items[i]]; } // shuffle
   ui.test = { items, ctx, title, i: 0, answers: [], result: null };
   ui.view = 'test'; render();
 }
@@ -382,23 +387,39 @@ function test() {
     $('#retry-wrong')?.addEventListener('click', () => startTest(wrong, ctx, title));
     $('#retry-all').onclick = () => startTest(t.items, ctx, title);
   } else {
-    const w = wordOf(t.items[t.i]);
+    // Built once per test; only the word and the answer box change, so the iPad keyboard stays up between questions.
+    // Buttons sit above the answer box so the on-screen keyboard can't cover them.
     $('#app').innerHTML = `
-      <header>${back}<h1>${esc(t.title)}</h1><small>${t.i + 1} / ${t.items.length}</small></header>
+      <header>${back}<h1>${esc(t.title)}</h1><small id="q-count"></small></header>
       <form id="qa" class="quiz">
-        <div class="quiz-en">${esc(w.en)}</div>
-        <input id="ans" autocomplete="off" autocapitalize="off" placeholder="뜻을 쓰세요" value="${esc(t.answers[t.i] || '')}">
+        <div class="quiz-en" id="q-en"></div>
         <div class="pager">
-          <button type="button" class="btn ghost" id="prev-q" ${t.i ? '' : 'disabled'}>◀ 이전</button>
+          <button type="button" class="btn ghost" id="prev-q">◀ 이전</button>
           <button type="button" class="btn ghost" id="skip">모름</button>
-          <button class="btn">${t.i < t.items.length - 1 ? '다음 ▶' : '채점하기'}</button>
+          <button class="btn" id="next-q"></button>
         </div>
+        <input id="ans" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="next" placeholder="뜻을 쓰세요">
       </form>`;
-    $('#ans').focus();
-    const next = () => { t.answers[t.i] = $('#ans').value.trim(); if (++t.i < t.items.length) test(); else finishTest(); };
-    $('#qa').onsubmit = e => { e.preventDefault(); next(); };
-    $('#skip').onclick = () => { $('#ans').value = ''; next(); };
-    $('#prev-q').onclick = () => { t.answers[t.i] = $('#ans').value.trim(); t.i--; test(); };
+    const ans = $('#ans');
+    const show = () => {
+      $('#q-en').textContent = wordOf(t.items[t.i]).en;
+      $('#q-count').textContent = `${t.i + 1} / ${t.items.length}`;
+      ans.value = t.answers[t.i] || '';
+      $('#prev-q').disabled = !t.i;
+      $('#next-q').textContent = t.i < t.items.length - 1 ? '다음 ▶' : '채점하기';
+    };
+    const go = d => {
+      t.answers[t.i] = ans.value.trim().replace(/[.。]+$/, '').trim(); // drop a stray period from the keyboard
+      t.i += d;
+      if (t.i >= t.items.length) return finishTest();
+      show(); ans.focus();
+    };
+    // Tapping a button must not take focus from the answer box (that closed the keyboard and swallowed the first tap).
+    document.querySelectorAll('#qa button').forEach(b => b.addEventListener('pointerdown', e => e.preventDefault()));
+    $('#qa').onsubmit = e => { e.preventDefault(); go(1); };
+    $('#skip').onclick = () => { ans.value = ''; go(1); };
+    $('#prev-q').onclick = () => go(-1);
+    show(); ans.focus();
   }
   $('#quit').onclick = () => {
     if (!t.result && t.i && !confirm('시험을 그만둘까요? 기록이 안 남아요.')) return;
@@ -515,10 +536,10 @@ function day() {
     }).join('')}</div>` : `<div class="empty">🔒 Day ${n - 1}의 1차 시험을 먼저 끝내주세요.</div>`}
     ${words.length ? `<div class="toolbar"><button class="btn ghost" id="toggle-all">${ui.hideAll ? '뜻 전부 보기' : '뜻 전부 가리기'}</button></div>
     <div class="sheet grid2">${words.map((w, i) => `
-      <div class="word"><span class="n">${w.mark && w.mark !== 'o' ? MARK[w.mark] : i + 1}</span><span class="en">${esc(w.en)}</span>
+      <div class="word"><span class="n">${i + 1}</span><span class="en"><span class="${w.wrong ? 'hl' : ''}">${esc(w.en)}</span></span>
       <span class="ko ${hidden(i) ? 'hidden' : ''}" data-ko="${i}">${esc(w.ko)}</span>
       <span class="acts">${w.syn ? '' : `<button class="mini" data-rel="${i}" title="유의어·반의어">유·반</button>`}<button class="mini ${ui.exOpen.has(i) ? 'on' : ''}" data-ex="${i}">예문</button></span>
-      ${(w.syn?.length || w.ant?.length) ? `<div class="extra">${['syn', 'ant'].flatMap(s => (w[s] || []).map(x => `<span class="chip ${s}">${x.mark && x.mark !== 'o' ? MARK[x.mark] : ''}<b>${esc(x.en)}</b>
+      ${(w.syn?.length || w.ant?.length) ? `<div class="extra">${['syn', 'ant'].flatMap(s => (w[s] || []).map(x => `<span class="chip ${s}"><b class="${x.wrong ? 'hl' : ''}">${esc(x.en)}</b>
           <span class="cko ${hidden(i) ? 'hidden' : ''}" data-ko="${i}">${esc(x.ko)}</span></span>`)).join('')}</div>` : ''}
       ${w.ex && ui.exOpen.has(i) ? `<div class="extra"><div class="ex">${esc(w.ex.en)}<small>${esc(w.ex.ko)}</small></div></div>` : ''}
       </div>`).join('')}</div>` : (open ? '<p class="hint">이 Day는 새 단어 없이 복습만 있어요. 단어를 더 넣으면 여기에 채워져요.</p>' : '')}

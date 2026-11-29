@@ -106,8 +106,10 @@
   .word.result .ko { cursor: default; }
   .word.result .mine { color: var(--muted); }
   .quiz { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 40px 24px 24px; }
-  .quiz-en { font-size: 40px; font-weight: 700; text-align: center; margin-bottom: 32px; word-break: break-word; }
-  .quiz input { font-size: 22px; padding: 16px; text-align: center; }
+  .quiz-en { font-size: 40px; font-weight: 700; text-align: center; margin-bottom: 20px; word-break: break-word; }
+  .quiz input { font-size: 22px; padding: 16px; text-align: center; margin-top: 14px; }
+  /* highlighter on words that were ever wrong */
+  .hl { background: linear-gradient(transparent 35%, #fff176 35%, #fff176 92%, transparent 92%); padding: 0 2px; border-radius: 2px; }
   .pager { display: flex; gap: 10px; margin-top: 16px; }
   .pager .btn { flex: 1; }
   .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
