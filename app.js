@@ -20,7 +20,7 @@ const save = () => localStorage.setItem(KEY, JSON.stringify(db));
 save();
 if (navigator.storage?.persist) navigator.storage.persist();
 
-const ui = { view: 'home', folderId: 'daily', dayN: 1, draft: [], hideAll: false, shown: new Set(), exOpen: new Set() };
+const ui = { view: 'home', folderId: 'daily', dayN: 1, draft: [], hideAll: false, shown: new Set(), exOpen: new Set(), posTried: new Set() };
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -139,19 +139,40 @@ async function claude(system, content, schema) {
   return JSON.parse(j.content.filter(b => b.type === 'text').map(b => b.text).join(''));
 }
 
+const POS_RULE = `Part of speech abbreviations: n. (noun), v. (verb), a. (adjective), ad. (adverb), prep., conj., pron., int., phr. (phrase or idiom).
+If the meaning covers two, join them like "n., v.".`;
 const EXTRACT_SYSTEM = `You read photos of English vocabulary lists or textbook pages for a Korean student.
 Return every English word or phrase in the photo, in the order shown, with its Korean meaning.
 Use the Korean meaning printed in the photo when there is one; otherwise write a short, common Korean meaning.
 If the photo shows an example sentence for a word (next to or under it), put it in ex_en and its Korean translation in ex_ko
 (use the printed translation if there is one, otherwise translate it). If there is no example sentence, leave both empty.
+Give pos, the part of speech for that meaning (use the one printed in the photo if any).
+${POS_RULE}
 Skip page numbers and headings. Do not add words that are not in the photo.`;
 const EXTRACT_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['words'],
   properties: { words: { type: 'array', items: {
-    type: 'object', additionalProperties: false, required: ['en', 'ko', 'ex_en', 'ex_ko'],
-    properties: { en: { type: 'string' }, ko: { type: 'string' }, ex_en: { type: 'string' }, ex_ko: { type: 'string' } }
+    type: 'object', additionalProperties: false, required: ['en', 'ko', 'pos', 'ex_en', 'ex_ko'],
+    properties: { en: { type: 'string' }, ko: { type: 'string' }, pos: { type: 'string' }, ex_en: { type: 'string' }, ex_ko: { type: 'string' } }
   } } }
 };
+
+// Fills missing pos for a Day's words in one call (words typed by hand, or saved before pos existed).
+const POS_SYSTEM = `For each English word, give its part of speech in the sense of the given Korean meaning.\n${POS_RULE}`;
+const POS_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['items'],
+  properties: { items: { type: 'array', items: {
+    type: 'object', additionalProperties: false, required: ['i', 'pos'],
+    properties: { i: { type: 'integer' }, pos: { type: 'string' } }
+  } } }
+};
+async function fillPos(words) {
+  const ask = words.map((w, i) => ({ i, en: w.en, ko: w.ko })).filter(x => !words[x.i].pos);
+  if (!ask.length) return;
+  const out = await ai(POS_SYSTEM, JSON.stringify(ask), POS_SCHEMA);
+  for (const { i, pos } of out.items) if (words[i] && !words[i].pos) words[i].pos = pos.trim();
+  save();
+}
 
 // Shrink photos before upload: fewer tokens, faster on iPad.
 function toJpegBase64(file, max = 1568) {
@@ -183,7 +204,7 @@ $('#photo').addEventListener('change', async e => {
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
         { type: 'text', text: 'Extract the vocabulary.' }
       ], EXTRACT_SCHEMA);
-      for (const w of out.words) if (w.en.trim()) found.push({ en: w.en, ko: w.ko, ex: w.ex_en.trim() ? { en: w.ex_en.trim(), ko: w.ex_ko.trim() } : null });
+      for (const w of out.words) if (w.en.trim()) found.push({ en: w.en, ko: w.ko, pos: w.pos.trim(), ex: w.ex_en.trim() ? { en: w.ex_en.trim(), ko: w.ex_ko.trim() } : null });
     }
     if (!found.length) throw new Error('사진에서 영단어를 찾지 못했어요.');
     ui.draft = found; ui.manual = false; ui.view = 'review';
@@ -510,14 +531,14 @@ function review() {
   $('#cancel').onclick = () => { if (confirm(ui.manual ? '입력한 단어를 버릴까요?' : '찾은 단어를 버릴까요?')) { ui.draft = []; ui.view = 'home'; render(); } };
   $('#save').onclick = async () => {
     if (ui.draft.some(w => w.en.trim() && !w.ko.trim()) && !(await fillMeanings(ui.draft))) return review();
-    const words = ui.draft.filter(w => w.en.trim()).map(w => ({ id: uid(), en: w.en.trim(), ko: w.ko.trim(), ...(w.ex && { ex: w.ex }) }));
+    const words = ui.draft.filter(w => w.en.trim()).map(w => ({ id: uid(), en: w.en.trim(), ko: w.ko.trim(), ...(w.pos && { pos: w.pos }), ...(w.ex && { ex: w.ex }) }));
     if (!words.length) return alert('저장할 단어가 없어요.');
     f.words.push(...words);
     save(); ui.draft = []; ui.manual = false; ui.view = 'home'; render();
   };
 }
 
-function openDay(n) { ui.dayN = n; ui.view = 'day'; ui.hideAll = false; ui.shown = new Set(); ui.exOpen = new Set(); render(); }
+function openDay(n) { ui.dayN = n; ui.view = 'day'; ui.hideAll = false; ui.editMode = false; ui.shown = new Set(); ui.exOpen = new Set(); ui.posTried = new Set(); render(); }
 
 function day() {
   const f = folderOf(ui.folderId), plan = planDays(f), n = ui.dayN;
@@ -534,17 +555,19 @@ function day() {
         <span>${t.onlyWrong ? `틀린 적 있는 단어 ${count}개` : `${count}문제`}${t.done ? ` · ${md(t.done)} 완료` : ''}</span>
         <button class="btn ${t.done ? 'ghost' : ''}" data-task="${k}">${count ? (t.done ? '연습' : '시험 보기') : (t.done ? '완료' : '틀린 단어 없음 → 완료')}</button></div>`;
     }).join('')}</div>` : `<div class="empty">🔒 Day ${n - 1}의 1차 시험을 먼저 끝내주세요.</div>`}
-    ${words.length ? `<div class="toolbar"><button class="btn ghost" id="toggle-all">${ui.hideAll ? '뜻 전부 보기' : '뜻 전부 가리기'}</button></div>
+    ${words.length ? `<div class="toolbar"><button class="btn ghost" id="toggle-all" ${ui.editMode ? 'disabled' : ''}>${ui.hideAll ? '뜻 전부 보기' : '뜻 전부 가리기'}</button>
+      <button class="btn ${ui.editMode ? '' : 'ghost'}" id="edit-mode">${ui.editMode ? '✓ 수정 끝' : '✎ 뜻 수정'}</button></div>
     <div class="sheet grid2">${words.map((w, i) => `
-      <div class="word"><span class="n">${i + 1}</span><span class="en"><span class="${w.wrong ? 'hl' : ''}">${esc(w.en)}</span></span>
-      <span class="ko ${hidden(i) ? 'hidden' : ''}" data-ko="${i}">${esc(w.ko)}</span>
+      <div class="word"><span class="n">${i + 1}</span><span class="en"><span class="${w.wrong ? 'hl' : ''}">${esc(w.en)}</span>${w.pos ? ` <i class="pos">${esc(w.pos)}</i>` : ''}</span>
+      ${ui.editMode ? `<input class="ko-edit" data-edit="${i}" value="${esc(w.ko)}" aria-label="${esc(w.en)} 뜻">`
+        : `<span class="ko ${hidden(i) ? 'hidden' : ''}" data-ko="${i}">${esc(w.ko)}</span>`}
       <span class="acts">${w.syn ? '' : `<button class="mini" data-rel="${i}" title="유의어·반의어">유·반</button>`}<button class="mini ${ui.exOpen.has(i) ? 'on' : ''}" data-ex="${i}">예문</button></span>
       ${(w.syn?.length || w.ant?.length) ? `<div class="extra">${['syn', 'ant'].flatMap(s => (w[s] || []).map(x => `<span class="chip ${s}"><b class="${x.wrong ? 'hl' : ''}">${esc(x.en)}</b>
           <span class="cko ${hidden(i) ? 'hidden' : ''}" data-ko="${i}">${esc(x.ko)}</span></span>`)).join('')}</div>` : ''}
       ${w.ex && ui.exOpen.has(i) ? `<div class="extra"><div class="ex">${esc(w.ex.en)}<small>${esc(w.ex.ko)}</small></div></div>` : ''}
       </div>`).join('')}</div>` : (open ? '<p class="hint">이 Day는 새 단어 없이 복습만 있어요. 단어를 더 넣으면 여기에 채워져요.</p>' : '')}
     <div class="pager">
-      <button class="btn ghost" id="prev" ${n > 1 ? '' : 'disabled'}>◀ Day ${n - 1 || ''}</button>
+      <button class="btn ghost" id="prev" ${n > 1 ? '' : 'disabled'}>◀ ${n > 1 ? `Day ${n - 1}` : '이전'}</button>
       <button class="btn ghost" id="next" ${n < plan.length && isOpen(f, plan, n + 1) ? '' : 'disabled'}>Day ${n + 1} ▶</button>
     </div>`;
   document.querySelectorAll('[data-task]').forEach(b => b.onclick = () => {
@@ -565,6 +588,17 @@ function day() {
     if (w.ex) ui.exOpen.add(i);
   }));
   $('#toggle-all')?.addEventListener('click', () => { ui.hideAll = !ui.hideAll; ui.shown = new Set(); day(); });
+  $('#edit-mode')?.addEventListener('click', () => keepScroll(() => { ui.editMode = !ui.editMode; }));
+  document.querySelectorAll('[data-edit]').forEach(inp => inp.onchange = () => {
+    const v = inp.value.trim();
+    if (v) { words[+inp.dataset.edit].ko = v; save(); } else inp.value = words[+inp.dataset.edit].ko; // empty → keep the old meaning
+  });
+  // Part of speech for words that lack it: one background call per Day, tried once per visit.
+  const key = `${f.id}:${n}`;
+  if (words.some(w => !w.pos) && !ui.posTried.has(key)) {
+    ui.posTried.add(key);
+    fillPos(words).then(() => { if (ui.view === 'day' && ui.dayN === n && !ui.editMode) { const y = scrollY; day(); scrollTo(0, y); } }).catch(() => {});
+  }
   $('#prev').onclick = () => openDay(n - 1);
   $('#next').onclick = () => openDay(n + 1);
   bindGo();
